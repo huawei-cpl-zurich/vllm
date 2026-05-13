@@ -79,6 +79,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import compute_iteration_details
+from vllm.v1.vpp_trace import get_trace_writer, trace_instant, trace_span
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
@@ -113,6 +114,7 @@ class EngineCore:
             )
 
         self.log_stats = log_stats
+        get_trace_writer(vllm_config)
 
         # Setup Model.
         self.model_executor = executor_class(vllm_config)
@@ -405,30 +407,59 @@ class EngineCore:
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
         """
+        with trace_span("engine_step", "engine"):
+            # Check for any requests remaining in the scheduler - unfinished,
+            # or finished and not yet removed from the batch.
+            if not self.scheduler.has_requests():
+                return {}, False
+            with trace_span("schedule", "engine"):
+                scheduler_output = self.scheduler.schedule()
+            trace_batch_id = scheduler_output.trace_batch_id
+            with trace_span(
+                "execute_submit",
+                "engine",
+                trace_batch_id=trace_batch_id,
+            ):
+                future = self.model_executor.execute_model(
+                    scheduler_output, non_block=True
+                )
+            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+            with (
+                self.log_error_detail(scheduler_output),
+                self.log_iteration_details(scheduler_output),
+            ):
+                with trace_span(
+                    "future_wait",
+                    "engine",
+                    trace_batch_id=trace_batch_id,
+                ):
+                    model_output = future.result()
+                if model_output is None:
+                    with trace_span(
+                        "sample_tokens",
+                        "engine",
+                        trace_batch_id=trace_batch_id,
+                    ):
+                        model_output = self.model_executor.sample_tokens(
+                            grammar_output
+                        )
 
-        # Check for any requests remaining in the scheduler - unfinished,
-        # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
-            return {}, False
-        scheduler_output = self.scheduler.schedule()
-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
-        with (
-            self.log_error_detail(scheduler_output),
-            self.log_iteration_details(scheduler_output),
-        ):
-            model_output = future.result()
-            if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+            # Before processing the model output, process any aborts that happened
+            # during the model execution.
+            self._process_aborts_queue()
+            with trace_span(
+                "scheduler_update",
+                "engine",
+                trace_batch_id=trace_batch_id,
+            ):
+                engine_core_outputs = self.scheduler.update_from_output(
+                    scheduler_output, model_output
+                )
 
-        # Before processing the model output, process any aborts that happened
-        # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-
-        return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+            return (
+                engine_core_outputs,
+                scheduler_output.total_num_scheduled_tokens > 0,
+            )
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -459,6 +490,13 @@ class EngineCore:
 
         batch_queue = self.batch_queue
         assert batch_queue is not None
+        trace_instant(
+            "batch_queue_state",
+            "engine",
+            batch_queue_len=len(batch_queue),
+            batch_queue_size=self.batch_queue_size,
+            action="step_begin",
+        )
 
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
@@ -468,11 +506,17 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
-            scheduler_output = self.scheduler.schedule()
+            with trace_span("schedule", "engine"):
+                scheduler_output = self.scheduler.schedule()
             with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
-                )
+                with trace_span(
+                    "execute_submit",
+                    "engine",
+                    trace_batch_id=scheduler_output.trace_batch_id,
+                ):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
+                    )
             if self.is_ec_consumer:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
@@ -486,9 +530,14 @@ class EngineCore:
                     grammar_output = self.scheduler.get_grammar_bitmask(
                         scheduler_output
                     )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    with trace_span(
+                        "sample_submit",
+                        "engine",
+                        trace_batch_id=scheduler_output.trace_batch_id,
+                    ):
+                        future = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
                 else:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
@@ -497,6 +546,14 @@ class EngineCore:
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
+                trace_instant(
+                    "batch_queue_state",
+                    "engine",
+                    trace_batch_id=scheduler_output.trace_batch_id,
+                    batch_queue_len=len(batch_queue),
+                    batch_queue_size=self.batch_queue_size,
+                    action="append",
+                )
                 if (
                     model_executed
                     and len(batch_queue) < self.batch_queue_size
@@ -514,11 +571,24 @@ class EngineCore:
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
+        trace_instant(
+            "batch_queue_state",
+            "engine",
+            trace_batch_id=scheduler_output.trace_batch_id,
+            batch_queue_len=len(batch_queue),
+            batch_queue_size=self.batch_queue_size,
+            action="pop",
+        )
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
-            model_output = future.result()
+            with trace_span(
+                "future_wait",
+                "engine",
+                trace_batch_id=scheduler_output.trace_batch_id,
+            ):
+                model_output = future.result()
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -528,9 +598,14 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        with trace_span(
+            "scheduler_update",
+            "engine",
+            trace_batch_id=scheduler_output.trace_batch_id,
+        ):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -553,8 +628,23 @@ class EngineCore:
             grammar_output = self.scheduler.get_grammar_bitmask(
                 deferred_scheduler_output
             )
-            future = self.model_executor.sample_tokens(grammar_output, non_block=True)
+            with trace_span(
+                "sample_submit",
+                "engine",
+                trace_batch_id=deferred_scheduler_output.trace_batch_id,
+            ):
+                future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            trace_instant(
+                "batch_queue_state",
+                "engine",
+                trace_batch_id=deferred_scheduler_output.trace_batch_id,
+                batch_queue_len=len(batch_queue),
+                batch_queue_size=self.batch_queue_size,
+                action="append_deferred_sample",
+            )
 
         return engine_core_outputs, model_executed
 
@@ -1206,7 +1296,8 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
 
         # Step the engine core.
-        outputs, model_executed = self.step_fn()
+        with trace_span("engine_step", "engine"):
+            outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
         for output in outputs.items() if outputs else ():
             self.output_queue.put_nowait(output)

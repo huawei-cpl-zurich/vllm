@@ -238,6 +238,10 @@ class SchedulerOutput:
     # preventing stale NaN/data from corrupting attention or SSM computation.
     new_block_ids_to_zero: list[int] | None = None
 
+    # Private tracing identifier used to correlate scheduler, engine, and
+    # worker events. It does not affect scheduling behavior.
+    trace_batch_id: int = -1
+
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":
         return cls(
@@ -250,6 +254,7 @@ class SchedulerOutput:
             num_common_prefix_blocks=[],
             finished_req_ids=set(),
             free_encoder_mm_hashes=[],
+            trace_batch_id=-1,
         )
 
 

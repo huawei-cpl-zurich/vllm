@@ -55,6 +55,7 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.vpp_trace import trace_span
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -78,21 +79,28 @@ class AsyncIntermediateTensors(IntermediateTensors):
         tensors: dict[str, torch.Tensor],
         comm_handles: list[Handle] | None = None,
         comm_postprocess: list[Callable[[], None]] | None = None,
+        trace_metadata: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(tensors)
         self._comm_handles = comm_handles
         self._comm_postprocess = comm_postprocess
         self._comm_waited = False
+        self._trace_metadata = trace_metadata or {}
 
     def wait_for_comm(self) -> None:
         if self._comm_waited:
             return
-        if self._comm_handles:
-            for handle in self._comm_handles:
-                handle.wait()
-        if self._comm_postprocess:
-            for fn in self._comm_postprocess:
-                fn()
+        if self._trace_metadata:
+            span = trace_span("pp_recv_wait", "pp", **self._trace_metadata)
+        else:
+            span = nullcontext()
+        with span:
+            if self._comm_handles:
+                for handle in self._comm_handles:
+                    handle.wait()
+            if self._comm_postprocess:
+                for fn in self._comm_postprocess:
+                    fn()
         self._comm_waited = True
 
     def __getattribute__(self, name: str):

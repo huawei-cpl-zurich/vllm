@@ -60,6 +60,11 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.vpp_trace import (
+    get_trace_config,
+    request_id_for_trace,
+    trace_instant,
+)
 
 logger = init_logger(__name__)
 
@@ -101,6 +106,7 @@ class Scheduler(SchedulerInterface):
             defaultdict(set) if include_finished_set else None
         )
         self.prev_step_scheduled_req_ids: set[str] = set()
+        self._next_trace_batch_id: int = 0
 
         # Scheduling constraints.
         self.max_num_running_reqs = self.scheduler_config.max_num_seqs
@@ -881,6 +887,12 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.get_num_common_prefix_blocks(any_request_id)
                 )
 
+        trace_batch_id = self._next_trace_batch_id
+        self._next_trace_batch_id += 1
+        scheduled_new_req_count = len(scheduled_new_reqs)
+        scheduled_resumed_req_count = len(scheduled_resumed_reqs)
+        scheduled_cached_req_count = len(scheduled_running_reqs)
+
         # Construct the scheduler output.
         if self.use_v2_model_runner:
             scheduled_new_reqs = scheduled_new_reqs + scheduled_resumed_reqs
@@ -936,6 +948,21 @@ class Scheduler(SchedulerInterface):
             finished_req_ids=self.finished_req_ids,
             free_encoder_mm_hashes=self.encoder_cache_manager.get_freed_mm_hashes(),
             new_block_ids_to_zero=new_block_ids_to_zero,
+            trace_batch_id=trace_batch_id,
+        )
+        self._trace_scheduled_batch(
+            trace_batch_id=trace_batch_id,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=total_num_scheduled_tokens,
+            scheduled_new_req_count=scheduled_new_req_count,
+            scheduled_cached_req_count=scheduled_cached_req_count,
+            scheduled_resumed_req_count=scheduled_resumed_req_count,
+            preempted_req_count=len(preempted_reqs),
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_encoder_inputs=scheduled_encoder_inputs,
+            num_common_prefix_blocks=num_common_prefix_blocks,
+            new_block_ids_to_zero=new_block_ids_to_zero,
+            token_budget=token_budget,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -956,6 +983,101 @@ class Scheduler(SchedulerInterface):
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
+
+    def _trace_scheduled_batch(
+        self,
+        trace_batch_id: int,
+        num_scheduled_tokens: dict[str, int],
+        total_num_scheduled_tokens: int,
+        scheduled_new_req_count: int,
+        scheduled_cached_req_count: int,
+        scheduled_resumed_req_count: int,
+        preempted_req_count: int,
+        scheduled_spec_decode_tokens: dict[str, list[int]],
+        scheduled_encoder_inputs: dict[str, list[int]],
+        num_common_prefix_blocks: list[int],
+        new_block_ids_to_zero: list[int] | None,
+        token_budget: int,
+    ) -> None:
+        trace_config = get_trace_config(self.vllm_config)
+        if not trace_config.enabled:
+            return
+
+        total_prefill_tokens = 0
+        total_decode_tokens = 0
+        per_request: list[dict[str, Any]] = []
+        scheduled_token_values = list(num_scheduled_tokens.values())
+        for req_id, scheduled_tokens in num_scheduled_tokens.items():
+            request = self.requests.get(req_id)
+            if request is None:
+                computed_before = 0
+                prompt_tokens = 0
+                output_tokens = 0
+            else:
+                computed_before = request.num_computed_tokens
+                prompt_tokens = request.num_prompt_tokens
+                output_tokens = request.num_output_tokens
+            prefill_tokens = min(
+                max(prompt_tokens - computed_before, 0),
+                scheduled_tokens,
+            )
+            decode_tokens = scheduled_tokens - prefill_tokens
+            total_prefill_tokens += prefill_tokens
+            total_decode_tokens += decode_tokens
+            if trace_config.include_per_request:
+                per_request.append(
+                    {
+                        "req_id": request_id_for_trace(
+                            req_id, trace_config.include_raw_request_ids
+                        ),
+                        "scheduled_tokens": scheduled_tokens,
+                        "prefill_tokens": prefill_tokens,
+                        "decode_tokens": decode_tokens,
+                        "num_computed_tokens_before": computed_before,
+                        "num_prompt_tokens": prompt_tokens,
+                        "num_output_tokens": output_tokens,
+                    }
+                )
+
+        trace_instant(
+            "scheduler_batch",
+            "scheduler",
+            trace_batch_id=trace_batch_id,
+            total_tokens=total_num_scheduled_tokens,
+            num_reqs=len(num_scheduled_tokens),
+            scheduled_token_min=(
+                min(scheduled_token_values) if scheduled_token_values else 0
+            ),
+            scheduled_token_max=(
+                max(scheduled_token_values) if scheduled_token_values else 0
+            ),
+            total_prefill_tokens=total_prefill_tokens,
+            total_decode_tokens=total_decode_tokens,
+            is_mixed_prefill_decode=(
+                total_prefill_tokens > 0 and total_decode_tokens > 0
+            ),
+            scheduled_new_req_count=scheduled_new_req_count,
+            scheduled_cached_req_count=scheduled_cached_req_count,
+            scheduled_resumed_req_count=scheduled_resumed_req_count,
+            preempted_req_count=preempted_req_count,
+            scheduled_spec_decode_req_count=len(scheduled_spec_decode_tokens),
+            scheduled_spec_decode_token_count=sum(
+                len(tokens) for tokens in scheduled_spec_decode_tokens.values()
+            ),
+            scheduled_encoder_req_count=len(scheduled_encoder_inputs),
+            scheduled_encoder_input_count=sum(
+                len(inputs) for inputs in scheduled_encoder_inputs.values()
+            ),
+            num_common_prefix_blocks=num_common_prefix_blocks,
+            new_block_ids_to_zero_count=(
+                len(new_block_ids_to_zero) if new_block_ids_to_zero else 0
+            ),
+            running_queue_len=len(self.running),
+            waiting_queue_len=len(self.waiting),
+            skipped_waiting_queue_len=len(self.skipped_waiting),
+            remaining_token_budget=token_budget,
+            per_request=per_request,
+        )
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
